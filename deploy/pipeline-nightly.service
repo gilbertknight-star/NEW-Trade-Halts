@@ -1,0 +1,10 @@
+[Unit]
+Description=Halt Strategy — Nightly Data Pipeline
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/halt-strategy
+ExecStart=/root/halt-strategy/venv/bin/python -m pipeline.scheduler --once
+StandardOutput=journal
+StandardError=journal
