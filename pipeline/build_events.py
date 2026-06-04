@@ -38,6 +38,11 @@ def _load_bars(symbol: str, event_date) -> pd.DataFrame | None:
     key = (symbol, str(event_date))
     if key in _bar_cache:
         return _bar_cache[key]
+    # Memory-safe: cap the cache so a full historical build can't OOM a 1GB box.
+    # Events are processed in time order, so same-day cascading halts stay hot
+    # while older entries are evicted.
+    if len(_bar_cache) > 40:
+        _bar_cache.clear()
     p = bar_path(symbol, event_date)
     if not p.exists():
         _bar_cache[key] = None

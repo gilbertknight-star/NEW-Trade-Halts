@@ -27,6 +27,8 @@ def _load_bars(symbol: str, event_date: date) -> pd.DataFrame | None:
     key = (symbol, str(event_date))
     if key in _bar_cache:
         return _bar_cache[key]
+    if len(_bar_cache) > 40:   # memory-safe cap for 1GB droplet
+        _bar_cache.clear()
     p = bar_path(symbol, event_date)
     if not p.exists():
         _bar_cache[key] = None
