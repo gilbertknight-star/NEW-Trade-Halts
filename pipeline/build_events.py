@@ -12,19 +12,15 @@ Output: data/events/halt_events.parquet
 """
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
-from config.settings import (
-    HALT_EVENTS_PARQUET,
-    BARS_DIR,
-    UP_MIN_MOVE, MIN_RVOL, RVOL_SURGE_MINUTES,
-    LULD_PAUSE_MINUTES, EXIT_HOUR, EXIT_MINUTE,
-)
+from config.settings import HALT_EVENTS_PARQUET, BARS_DIR
+from backtest.filters import compute_metrics
 from pipeline.fetch_halts import get_luld_halts
 from pipeline.fetch_bars import bar_path, bars_exist
 
@@ -58,16 +54,37 @@ def _load_bars(symbol: str, event_date) -> pd.DataFrame | None:
         return None
 
 
+def _resume_dt(row: pd.Series):
+    """Build the resumption datetime (ET) from resume_date/resume_time,
+    falling back to the halt date if resume_date is blank."""
+    halt_dt = pd.to_datetime(row["event_dt_et"])
+    rd = str(row.get("resume_date") or "").strip()
+    rt = str(row.get("resume_time") or "").strip()
+    if not rt:
+        return None
+    try:
+        t = datetime.strptime(rt[:8], "%H:%M:%S").time()
+    except ValueError:
+        return None
+    try:
+        d = pd.to_datetime(rd).date() if rd else halt_dt.date()
+    except Exception:
+        d = halt_dt.date()
+    return datetime(d.year, d.month, d.day, t.hour, t.minute, t.second, tzinfo=ET)
+
+
 def _compute_event(row: pd.Series) -> dict:
-    sym  = row["symbol"]
-    d    = row["event_dt_et"].date()
-    bars = _load_bars(sym, d)
+    """Compute one event record using the SHARED filter (backtest.filters)."""
+    sym       = row["symbol"]
+    d         = pd.to_datetime(row["event_dt_et"]).date()
+    resume_dt = _resume_dt(row)
+    bars      = _load_bars(sym, d)
 
     base = {
         "symbol":          sym,
         "event_date":      d,
-        "halt_dt_et":      row["event_dt_et"],
-        "resume_time_raw": row["resume_time"],
+        "halt_dt_et":      pd.to_datetime(row["event_dt_et"]),
+        "resume_dt_et":    resume_dt,
         "bar_status":      "missing",
         "gap_up":          None,
         "rvol":            None,
@@ -80,79 +97,24 @@ def _compute_event(row: pd.Series) -> dict:
     }
 
     if bars is None or bars.empty:
-        base["bar_status"] = "missing"
         return base
-
     base["bar_status"] = "ok"
-    halt_utc = row["event_dt_et"].replace(tzinfo=ET).astimezone(pd.Timestamp.utcnow().tzinfo)
 
-    # Use UTC-aware index
-    open_utc  = pd.Timestamp(d.year, d.month, d.day, 13, 30, tzinfo=pd.Timestamp("UTC").tzinfo)
-    halt_utc  = pd.Timestamp(row["event_dt_et"].replace(tzinfo=ET)).tz_convert("UTC")
-    hs_utc    = halt_utc - pd.Timedelta(minutes=LULD_PAUSE_MINUTES)
-    ss_utc    = hs_utc   - pd.Timedelta(minutes=RVOL_SURGE_MINUTES)
-    exit_utc  = pd.Timestamp(d.year, d.month, d.day, EXIT_HOUR, EXIT_MINUTE, tzinfo=ET).tz_convert("UTC")
-
-    # Pre-halt close (last bar before halt started)
-    before_halt = bars[bars.index < hs_utc]
-    if before_halt.empty:
-        base["filter_reason"] = "no pre-halt bar"
-        return base
-    pre_halt_close = float(pd.to_numeric(before_halt.iloc[-1]["close"], errors="coerce"))
-    day_open_px    = float(pd.to_numeric(bars.iloc[0]["close"], errors="coerce"))
-    if not (np.isfinite(pre_halt_close) and pre_halt_close > 0):
-        base["filter_reason"] = "bad pre-halt price"
-        return base
-    if not (np.isfinite(day_open_px) and day_open_px > 0):
-        base["filter_reason"] = "bad day open price"
+    if resume_dt is None:
+        base["filter_reason"] = "no resume time"
         return base
 
-    base["pre_halt_close"] = round(pre_halt_close, 6)
-    base["day_open_px"]    = round(day_open_px, 6)
-
-    # Gap-up
-    gap = (pre_halt_close - day_open_px) / day_open_px
-    base["gap_up"] = round(gap, 6)
-    if gap < UP_MIN_MOVE:
-        base["filter_reason"] = f"gap-up {gap:.2%} < {UP_MIN_MOVE:.0%}"
-        return base
-
-    # RVOL
-    surge_bars    = bars[(bars.index >= ss_utc)  & (bars.index < hs_utc)]
-    baseline_bars = bars[(bars.index >= open_utc) & (bars.index < ss_utc)]
-    baseline_min  = (ss_utc - open_utc).total_seconds() / 60.0
-
-    if baseline_bars.empty or surge_bars.empty or baseline_min <= 0:
-        base["filter_reason"] = "no rvol baseline"
-        return base
-
-    surge_vol    = float(surge_bars["volume"].sum())
-    baseline_vol = float(baseline_bars["volume"].sum())
-    if baseline_vol <= 0 or surge_vol <= 0:
-        base["filter_reason"] = "zero volume"
-        return base
-
-    rvol = (surge_vol / RVOL_SURGE_MINUTES) / (baseline_vol / baseline_min)
-    base["rvol"] = round(rvol, 4)
-    if rvol < MIN_RVOL:
-        base["filter_reason"] = f"rvol {rvol:.2f} < {MIN_RVOL}"
-        return base
-
-    # Resume open
-    after_resume = bars[bars.index >= halt_utc]
-    if not after_resume.empty:
-        base["resume_open_px"] = round(
-            float(pd.to_numeric(after_resume.iloc[0].get("open", after_resume.iloc[0]["close"]),
-                                errors="coerce")), 6)
-
-    # EOD close
-    before_exit = bars[bars.index <= exit_utc]
-    if not before_exit.empty:
-        base["eod_close_px"] = round(
-            float(pd.to_numeric(before_exit.iloc[-1]["close"], errors="coerce")), 6)
-
-    base["passes_filters"] = True
-    base["filter_reason"]  = "ok"
+    m = compute_metrics(bars, resume_dt)
+    base.update({
+        "gap_up":         round(m["gap_up"], 6)        if m["gap_up"]        is not None else None,
+        "rvol":           round(m["rvol"], 4)          if m["rvol"]          is not None else None,
+        "pre_halt_close": round(m["pre_halt_close"],6) if m["pre_halt_close"] is not None else None,
+        "day_open_px":    round(m["day_open_px"], 6)   if m["day_open_px"]   is not None else None,
+        "resume_open_px": round(m["resume_open_px"],6) if m["resume_open_px"] is not None else None,
+        "eod_close_px":   round(m["eod_close_px"], 6)  if m["eod_close_px"]  is not None else None,
+        "passes_filters": bool(m["passes"]),
+        "filter_reason":  m["reason"],
+    })
     return base
 
 

@@ -47,23 +47,26 @@ def main() -> None:
         print("No trades generated.")
         return
 
+    funded = tr[tr["funded"]] if "funded" in tr.columns else tr
     eq = tr["equity_after"].values
     rm = np.maximum.accumulate(eq)
     dd = ((eq - rm) / rm * 100).min()
-    wr = (tr["ret_pct"] > 0).mean()
+
+    n_days = tr["date"].nunique()
 
     print(f"\n{'='*55}")
     print("BACKTEST RESULTS")
     print(f"{'='*55}")
-    print(f"  Period:        {tr['date'].min()} to {tr['date'].max()}")
-    print(f"  Trades:        {len(tr):,}")
-    print(f"  Win rate:      {wr:.1%}")
-    print(f"  Median trade:  {tr['ret_pct'].median():+.2f}%")
-    print(f"  Avg trade:     {tr['ret_pct'].mean():+.2f}%")
-    print(f"  Max drawdown:  {dd:.1f}%")
-    print(f"  Start equity:  ${args.equity:,.2f}")
-    print(f"  End equity:    ${eq[-1]:,.2f}")
-    print(f"  Total return:  {(eq[-1]/args.equity - 1)*100:+,.0f}%")
+    print(f"  Period:          {tr['date'].min()} to {tr['date'].max()}  ({n_days} trading days)")
+    print(f"  Qualifying signals: {len(tr):,}  ({len(tr)/max(n_days,1):.2f}/day)")
+    print(f"  Funded trades:      {len(funded):,}  ({len(funded)/max(n_days,1):.2f}/day)")
+    print(f"  Funded win rate:    {(funded['pnl']>0).mean():.1%}")
+    print(f"  Median signal ret:  {tr['ret_pct'].median():+.2f}%")
+    print(f"  Avg signal ret:     {tr['ret_pct'].mean():+.2f}%")
+    print(f"  Max drawdown:    {dd:.1f}%")
+    print(f"  Start equity:    ${args.equity:,.2f}")
+    print(f"  End equity:      ${eq[-1]:,.2f}")
+    print(f"  Total return:    {(eq[-1]/args.equity - 1)*100:+,.0f}%")
 
     out_path = Path(args.out) if args.out else REPORTS_DIR / "backtest_trades.csv"
     tr.to_csv(out_path, index=False)
